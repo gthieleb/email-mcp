@@ -995,6 +995,56 @@ describe('ImapService', () => {
       expect(message).toContain('Content-Type: text/plain; charset=utf-8');
       expect(message).not.toContain('multipart/alternative');
     });
+
+    // The no-attachment cases above are the byte-identical branch: a draft
+    // without files must not gain a multipart wrapper. This is the other side.
+    it('composes a multipart/mixed message that carries the attachment bytes', async () => {
+      const message = await savedMessage({
+        to: ['a@b.c'],
+        subject: 'mit Anhang',
+        body: 'Body',
+        attachments: [
+          {
+            filename: 'notiz.txt',
+            contentType: 'text/plain',
+            content: Buffer.from('hallo anhang'),
+          },
+        ],
+      });
+
+      expect(message).toContain('multipart/mixed');
+      expect(message).toContain('Content-Disposition: attachment; filename=notiz.txt');
+
+      const boundary = /boundary="([^"]+)"/.exec(message)?.[1];
+      expect(boundary).toBeDefined();
+      const part = message
+        .split(`--${boundary}`)
+        .find((chunk) => chunk.includes('filename=notiz.txt'));
+      expect(part).toBeDefined();
+
+      const encoded = part!.split('\r\n\r\n').slice(1).join('\r\n\r\n').replace(/\r\n/g, '').trim();
+      expect(Buffer.from(encoded, 'base64').toString()).toBe('hallo anhang');
+    });
+
+    it('keeps an inline attachment with its cid so the HTML body can resolve it', async () => {
+      const message = await savedMessage({
+        to: ['a@b.c'],
+        subject: 'mit Bild',
+        body: '<img src="cid:logo@bild">',
+        html: true,
+        attachments: [
+          {
+            filename: 'logo.png',
+            contentType: 'image/png',
+            content: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+            cid: 'logo@bild',
+          },
+        ],
+      });
+
+      expect(message).toContain('Content-ID: <logo@bild>');
+      expect(message).toContain('inline');
+    });
   });
 
   // -----------------------------------------------------------------------
