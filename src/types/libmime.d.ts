@@ -10,6 +10,8 @@ declare module 'libmime' {
     decodeWords(value: string): string;
     /** Encode a header value's non-ASCII runs as RFC 2047 words. */
     encodeWords(value: string, mimeWordEncoding?: string, maxLength?: number): string;
+    /** Best-effort MIME type from a filename ("report.pdf" -> application/pdf). */
+    detectMimeType(filename: string): string;
   }
   const libmime: Libmime;
   export = libmime;

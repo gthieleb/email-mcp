@@ -1130,7 +1130,9 @@ Other formats behave as follows:
   `contentId`, and `inline`, and downloadable via `download_attachment`'s
   `partId`. To embed one when sending, pass
   `{path, cid, contentType}` in `attachments` and reference it as
-  `<img src="cid:…">`.
+  `<img src="cid:…">`. Where the server cannot see the file, pass
+  `{content, filename, cid, contentType}` with base64 bytes instead —
+  `save_draft` and the send tools accept both forms.
 - **Bounces** (`multipart/report`) — the machine-readable
   `message/delivery-status` part is surfaced separately from the body.
 - **Calendar invites** — handled by `extract_calendar` / `add_to_calendar`,
@@ -1181,8 +1183,8 @@ text; pass `html: true` to `forward_email` to also carry the original HTML.
 | `send_email` | Send a new email (plain text or HTML, CC/BCC) |
 | `reply_email` | Reply with proper threading (In-Reply-To, References) |
 | `forward_email` | Forward with original content quoted |
-| `save_draft` | Save an email draft to the Drafts folder |
-| `send_draft` | Send an existing draft and remove from Drafts |
+| `save_draft` | Save an email draft to the Drafts folder, optionally with attachments (`content` base64 or `path`) |
+| `send_draft` | Send an existing draft (carrying its attachments) and remove it from Drafts |
 | `apply_template` | Apply a template with variable substitution |
 | `schedule_email` | Schedule an email for future delivery |
 | `list_scheduled` | List scheduled emails by status |

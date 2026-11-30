@@ -24,16 +24,18 @@ const FORWARD_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
  * as a classic attachment it would show up as a stray file instead of
  * rendering where the <img src="cid:..."> points.
  */
-function toTransportAttachment({ filename, path, cid, contentType }: PreparedAttachment): {
+function toTransportAttachment({ filename, path, content, cid, contentType }: PreparedAttachment): {
   filename: string;
-  path: string;
+  path?: string;
+  content?: Buffer;
   cid?: string;
   contentDisposition?: 'inline';
   contentType?: string;
 } {
   return {
     filename,
-    path,
+    // A base64-supplied file has no path; the transport takes the bytes.
+    ...(content !== undefined ? { content } : { path }),
     ...(cid ? { cid, contentDisposition: 'inline' as const } : {}),
     ...(contentType ? { contentType } : {}),
   };

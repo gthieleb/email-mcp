@@ -6,8 +6,14 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import audit from '../safety/audit.js';
 
+import {
+  DRAFT_ATTACHMENT_LIMITS,
+  formatSize,
+  resolveAttachmentBuffers,
+} from '../services/attachments.js';
 import type ImapService from '../services/imap.service.js';
 import type SmtpService from '../services/smtp.service.js';
+import { attachmentInputSchema } from './send.tool.js';
 
 export default function registerDraftTools(
   server: McpServer,
@@ -41,11 +47,33 @@ export default function registerDraftTools(
           .describe(
             'Full References chain for threading (original references plus its Message-ID)',
           ),
+        attachments: z
+          .array(attachmentInputSchema)
+          .optional()
+          .describe(
+            'Files to store in the draft: {content, filename, cid?, contentType?} with base64 bytes (the deployed server cannot see your disk), {path, ...} for a file on the server, or a bare path. Limits: 10 files, 25 MB each, 40 MB total. send_draft sends them along with the draft.',
+          ),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    async ({ account, to, subject, body, cc, bcc, html, in_reply_to: inReplyTo, references }) => {
+    async ({
+      account,
+      to,
+      subject,
+      body,
+      cc,
+      bcc,
+      html,
+      in_reply_to: inReplyTo,
+      references,
+      attachments,
+    }) => {
       try {
+        // Bytes for MIME composition: the service never does I/O on its own.
+        const resolved = attachments?.length
+          ? await resolveAttachmentBuffers(attachments, DRAFT_ATTACHMENT_LIMITS)
+          : undefined;
+
         const result = await imapService.saveDraft(account, {
           to,
           subject,
@@ -55,15 +83,22 @@ export default function registerDraftTools(
           html,
           inReplyTo,
           references,
+          ...(resolved?.length ? { attachments: resolved } : {}),
         });
 
         await audit.log('save_draft', account, { to, subject }, 'ok');
+
+        const report = resolved?.length
+          ? `\n📎 Attachments (${resolved.length}): ${resolved
+              .map((a) => `${a.filename} (${formatSize(a.content.length)})`)
+              .join(', ')}`
+          : '';
 
         return {
           content: [
             {
               type: 'text' as const,
-              text: `📝 Draft saved (ID: ${result.id}, folder: ${result.mailbox}).`,
+              text: `📝 Draft saved (ID: ${result.id}, folder: ${result.mailbox}).${report}`,
             },
           ],
         };

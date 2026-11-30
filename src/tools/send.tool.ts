@@ -11,9 +11,10 @@ import { formatSize, prepareAttachments } from '../services/attachments.js';
 import type SmtpService from '../services/smtp.service.js';
 
 /**
- * A bare path, or a path with inline/cid metadata. The object form exists for
- * HTML mail embedding images: give the file a cid and reference it in the
- * body as <img src="cid:...">.
+ * A bare path, a path with inline/cid metadata, or base64 bytes. The object
+ * forms exist for HTML mail embedding images (give the file a cid and
+ * reference it in the body as <img src="cid:...">) and for callers whose files
+ * are not on the server, where `content` is the only usable form.
  */
 export const attachmentInputSchema = z.union([
   z.string(),
@@ -38,6 +39,30 @@ export const attachmentInputSchema = z.union([
     // Strict so a near-miss key fails loudly. Writing `contentId` for `cid`
     // would otherwise be dropped silently and the send would "succeed" with
     // an image that never embeds.
+    .strict(),
+  z
+    .object({
+      content: z
+        .string()
+        .describe(
+          'File bytes as base64 (no whitespace, correct padding) — use when no path is reachable',
+        ),
+      filename: z
+        .string()
+        .describe('Filename shown to the recipient — required: raw bytes carry no name'),
+      cid: z
+        .string()
+        .optional()
+        .describe(
+          'Content-ID for inline embedding — reference as <img src="cid:...."> in an HTML body',
+        ),
+      contentType: z
+        .string()
+        .optional()
+        .describe('Explicit MIME type when the filename would misdetect'),
+    })
+    // Mutually exclusive with the path form by construction: an object that
+    // carries both fails both strict variants.
     .strict(),
 ]);
 
@@ -81,7 +106,7 @@ export default function registerSendTools(
           .array(attachmentInputSchema)
           .optional()
           .describe(
-            `Files to attach: plain paths, or {path, cid, contentType, filename} objects for inline images. Sizes are checked before sending; the base64-encoded total must stay under the account's effective limit (global cap ${sendLimit.globalMb} MB; known provider or per-account limits may be stricter).`,
+            `Files to attach: plain paths, or {path, cid, contentType, filename} objects for inline images — or {content (base64), filename, cid, contentType} when the file is not reachable on the server. Sizes are checked before sending; the base64-encoded total must stay under the account's effective limit (global cap ${sendLimit.globalMb} MB; known provider or per-account limits may be stricter).`,
           ),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
@@ -153,7 +178,7 @@ export default function registerSendTools(
           .array(attachmentInputSchema)
           .optional()
           .describe(
-            `Files to attach: plain paths, or {path, cid, contentType, filename} objects for inline images. Sizes are checked before sending; the base64-encoded total must stay under the account's effective limit (global cap ${sendLimit.globalMb} MB; known provider or per-account limits may be stricter).`,
+            `Files to attach: plain paths, or {path, cid, contentType, filename} objects for inline images — or {content (base64), filename, cid, contentType} when the file is not reachable on the server. Sizes are checked before sending; the base64-encoded total must stay under the account's effective limit (global cap ${sendLimit.globalMb} MB; known provider or per-account limits may be stricter).`,
           ),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
