@@ -1,5 +1,6 @@
 import type { TestServices } from './helpers/index.js';
 import {
+  buildSecondTestAccount,
   buildTestAccount,
   createTestServices,
   TEST_ACCOUNT_NAME,
@@ -74,6 +75,68 @@ describe('Email Draft Operations', () => {
       expect(result.messageId).toBeTruthy();
 
       await waitForDelivery();
+    });
+
+    // The draft is written as raw MIME straight into Drafts (not via
+    // save_draft, which cannot take attachments yet) so this test stands on
+    // its own regardless of the save_draft feature.
+    it('keeps the draft attachments when sending it', async () => {
+      const recipient = buildSecondTestAccount();
+      const recvServices = createTestServices(recipient);
+
+      try {
+        const raw = [
+          'From: test@localhost',
+          'To: bob@localhost',
+          'Subject: Draft with attachment',
+          'Date: Mon, 01 Jan 2026 00:00:00 +0000',
+          'MIME-Version: 1.0',
+          'Content-Type: multipart/mixed; boundary="B1"',
+          '',
+          '--B1',
+          'Content-Type: text/plain; charset=utf-8',
+          '',
+          'Body',
+          '--B1',
+          'Content-Type: text/plain; name="notiz.txt"',
+          'Content-Disposition: attachment; filename="notiz.txt"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          Buffer.from('hallo anhang').toString('base64'),
+          '--B1--',
+        ].join('\r\n');
+
+        const client = await services.connections.getImapClient(TEST_ACCOUNT_NAME);
+        const appended = await client.append('Drafts', Buffer.from(raw), ['\\Draft']);
+        const draftId = (appended as unknown as { uid?: number }).uid ?? 0;
+        expect(draftId).toBeTruthy();
+
+        await services.smtpService.sendDraft(TEST_ACCOUNT_NAME, draftId, 'Drafts');
+        await waitForDelivery();
+
+        const listing = await recvServices.imapService.listEmails(recipient.name, {
+          mailbox: 'INBOX',
+          subject: 'Draft with attachment',
+        });
+        expect(listing.items).toHaveLength(1);
+
+        const received = await recvServices.imapService.getEmail(
+          recipient.name,
+          String(listing.items[0]!.id),
+          'INBOX',
+        );
+        expect(received.attachments.map((a) => a.filename)).toContain('notiz.txt');
+
+        const part = await recvServices.imapService.downloadAttachment(
+          recipient.name,
+          String(listing.items[0]!.id),
+          'INBOX',
+          { filename: 'notiz.txt' },
+        );
+        expect(Buffer.from(part.contentBase64, 'base64').toString()).toBe('hallo anhang');
+      } finally {
+        await recvServices.connections.closeAll();
+      }
     });
   });
 });
