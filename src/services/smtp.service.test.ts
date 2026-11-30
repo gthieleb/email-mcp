@@ -168,6 +168,128 @@ describe('SmtpService', () => {
       expect(call.html).toBe('<p>drafted <b>text</b></p>');
       expect(call.text).toBe('drafted text');
     });
+
+    it('passes the attachments of the draft to the transport', async () => {
+      const imap = {
+        fetchDraft: vi.fn().mockResolvedValue({
+          email: {
+            to: [{ address: 'a@b.c' }],
+            subject: 'Draft',
+            bodyText: 'body',
+            attachments: [{ filename: 'notiz.txt', mimeType: 'text/plain', size: 12, partId: '2' }],
+          },
+          mailbox: 'Drafts',
+        }),
+        downloadAttachment: vi.fn().mockResolvedValue({
+          filename: 'notiz.txt',
+          mimeType: 'text/plain',
+          size: 12,
+          contentBase64: Buffer.from('hallo anhang').toString('base64'),
+        }),
+        deleteDraft: vi.fn().mockResolvedValue(undefined),
+      } as unknown as ImapService;
+      service = new SmtpService(connections, rateLimiter, imap);
+
+      await service.sendDraft('test', 7);
+
+      const call = transport.sendMail.mock.calls[0]![0];
+      expect(call.attachments).toHaveLength(1);
+      expect(call.attachments[0].filename).toBe('notiz.txt');
+      expect(call.attachments[0].contentType).toBe('text/plain');
+      expect(Buffer.isBuffer(call.attachments[0].content)).toBe(true);
+      expect(call.attachments[0].content.toString()).toBe('hallo anhang');
+    });
+
+    it('loads a draft attachment with the 25 MB send cap, not the 5 MB download default', async () => {
+      const downloadAttachment = vi.fn().mockResolvedValue({
+        filename: 'gross.bin',
+        mimeType: 'application/octet-stream',
+        size: 20 * 1024 * 1024,
+        contentBase64: Buffer.from('x').toString('base64'),
+      });
+      const imap = {
+        fetchDraft: vi.fn().mockResolvedValue({
+          email: {
+            to: [{ address: 'a@b.c' }],
+            subject: 'Draft',
+            bodyText: 'body',
+            attachments: [{ filename: 'gross.bin', mimeType: 'application/octet-stream', size: 1 }],
+          },
+          mailbox: 'Drafts',
+        }),
+        downloadAttachment,
+        deleteDraft: vi.fn().mockResolvedValue(undefined),
+      } as unknown as ImapService;
+      service = new SmtpService(connections, rateLimiter, imap);
+
+      await service.sendDraft('test', 7);
+
+      expect(downloadAttachment).toHaveBeenCalledWith(
+        'test',
+        '7',
+        'Drafts',
+        { filename: 'gross.bin' },
+        25 * 1024 * 1024,
+      );
+    });
+
+    it('keeps inline draft parts inline so their cid still resolves', async () => {
+      const imap = {
+        fetchDraft: vi.fn().mockResolvedValue({
+          email: {
+            to: [{ address: 'a@b.c' }],
+            subject: 'Draft',
+            bodyHtml: '<img src="cid:logo@bild">',
+            attachments: [
+              {
+                filename: 'logo.png',
+                mimeType: 'image/png',
+                size: 1234,
+                partId: '2',
+                contentId: 'logo@bild',
+                inline: true,
+              },
+            ],
+          },
+          mailbox: 'Drafts',
+        }),
+        downloadAttachment: vi.fn().mockResolvedValue({
+          filename: 'logo.png',
+          mimeType: 'image/png',
+          size: 1234,
+          contentBase64: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
+        }),
+        deleteDraft: vi.fn().mockResolvedValue(undefined),
+      } as unknown as ImapService;
+      service = new SmtpService(connections, rateLimiter, imap);
+
+      await service.sendDraft('test', 7);
+
+      const call = transport.sendMail.mock.calls[0]![0];
+      expect(call.attachments[0].cid).toBe('logo@bild');
+      expect(call.attachments[0].contentDisposition).toBe('inline');
+    });
+
+    it('sends no attachments key when the draft has none', async () => {
+      const imap = {
+        fetchDraft: vi.fn().mockResolvedValue({
+          email: {
+            to: [{ address: 'a@b.c' }],
+            subject: 'Draft',
+            bodyText: 'body',
+            attachments: [],
+          },
+          mailbox: 'Drafts',
+        }),
+        deleteDraft: vi.fn().mockResolvedValue(undefined),
+      } as unknown as ImapService;
+      service = new SmtpService(connections, rateLimiter, imap);
+
+      await service.sendDraft('test', 7);
+
+      const call = transport.sendMail.mock.calls[0]![0];
+      expect(call.attachments).toBeUndefined();
+    });
   });
 });
 

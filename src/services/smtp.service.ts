@@ -19,6 +19,13 @@ import type ImapService from './imap.service.js';
 const FORWARD_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
 
 /**
+ * Per-file ceiling when re-reading a draft's attachments for sending. The
+ * download tool's 5 MB default is a browsing convenience; a file the user
+ * attached to the draft is a send, so it gets the send ceiling.
+ */
+const DRAFT_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+
+/**
  * Narrow a prepared attachment to what nodemailer needs. A cid moves the file
  * into multipart/related beside the HTML part, so it must ship as inline —
  * as a classic attachment it would show up as a stray file instead of
@@ -379,6 +386,31 @@ export default class SmtpService {
     const to = draft.to.map((a) => a.address).join(', ');
     const cc = draft.cc?.map((a) => a.address).join(', ');
 
+    // The parsed draft is a summary: its files live in the MIME parts. Without
+    // re-reading them the rebuilt mail object below would silently send a
+    // draft minus its attachments.
+    const attachments = draft.attachments?.length
+      ? await Promise.all(
+          draft.attachments.map(async (meta) => {
+            const part = await this.imapService.downloadAttachment(
+              accountName,
+              String(draftId),
+              draftsPath,
+              meta.partId !== undefined ? { partId: meta.partId } : { filename: meta.filename },
+              DRAFT_ATTACHMENT_MAX_BYTES,
+            );
+            return {
+              filename: part.filename,
+              content: Buffer.from(part.contentBase64, 'base64'),
+              contentType: part.mimeType,
+              ...(meta.contentId
+                ? { cid: meta.contentId, contentDisposition: 'inline' as const }
+                : {}),
+            };
+          }),
+        )
+      : undefined;
+
     const mail = {
       from: account.fullName ? `"${account.fullName}" <${account.email}>` : account.email,
       to,
@@ -389,6 +421,7 @@ export default class SmtpService {
       ...(draft.bodyHtml
         ? { html: draft.bodyHtml, text: draft.bodyText ?? stripHtml(draft.bodyHtml) }
         : { text: draft.bodyText ?? '' }),
+      ...(attachments?.length ? { attachments } : {}),
     };
 
     const result = await transport.sendMail(mail);
