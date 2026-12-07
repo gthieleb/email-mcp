@@ -2,7 +2,9 @@ import type { TestServices } from './helpers/index.js';
 import {
   buildSecondTestAccount,
   buildTestAccount,
+  createMcpHarness,
   createTestServices,
+  type McpHarness,
   TEST_ACCOUNT_NAME,
   waitForDelivery,
 } from './helpers/index.js';
@@ -138,5 +140,81 @@ describe('Email Draft Operations', () => {
         await recvServices.connections.closeAll();
       }
     });
+  });
+});
+
+/**
+ * save_draft now takes files. Driven through the real MCP tool layer so the
+ * zod schema, the resolver and the MIME composer all run as in production.
+ * Only the stored draft is asserted here: sending it is covered by the
+ * sendDraft test above.
+ */
+describe('save_draft with attachments (MCP tool layer)', () => {
+  let services: TestServices;
+  let harness: McpHarness;
+
+  beforeAll(async () => {
+    services = createTestServices(buildTestAccount());
+    try {
+      await services.imapService.createMailbox(TEST_ACCOUNT_NAME, 'Drafts');
+    } catch {
+      // Already exists, ignore
+    }
+    harness = await createMcpHarness(services.imapService, services.smtpService, 25);
+  });
+
+  afterAll(async () => {
+    await harness.close();
+    await services.connections.closeAll();
+  });
+
+  it('stores a base64 attachment and shows it on the saved draft', async () => {
+    const saved = await harness.call('save_draft', {
+      account: TEST_ACCOUNT_NAME,
+      to: ['bob@example.test'],
+      subject: 'Draft with a stored attachment',
+      body: 'see attachment',
+      attachments: [
+        {
+          content: Buffer.from('hallo anhang').toString('base64'),
+          filename: 'notiz.txt',
+          contentType: 'text/plain',
+        },
+      ],
+    });
+    expect(saved.isError).toBe(false);
+    expect(saved.text).toContain('notiz.txt');
+
+    const listing = await harness.call('list_emails', {
+      account: TEST_ACCOUNT_NAME,
+      mailbox: 'Drafts',
+      subject: 'Draft with a stored attachment',
+      pageSize: 25,
+    });
+    const id = listing.text.match(/^\[(\d+)\]/m)?.[1];
+    expect(id).toBeDefined();
+
+    const email = await harness.call('get_email', {
+      account: TEST_ACCOUNT_NAME,
+      emailId: id,
+      mailbox: 'Drafts',
+    });
+    expect(email.text).toContain('notiz.txt');
+    // BODYSTRUCTURE reports the ENCODED octet count, so assert the shape
+    // rather than the 12 raw bytes.
+    expect(email.text).toMatch(/notiz\.txt \(text\/plain, \d+(\.\d+)? (B|KB)/);
+  });
+
+  it('rejects invalid base64 instead of storing an empty file', async () => {
+    const saved = await harness.call('save_draft', {
+      account: TEST_ACCOUNT_NAME,
+      to: ['bob@example.test'],
+      subject: 'Draft with broken attachment',
+      body: 'see attachment',
+      attachments: [{ content: 'not base64!', filename: 'broken.txt' }],
+    });
+
+    expect(saved.isError).toBe(true);
+    expect(saved.text).toMatch(/base64/i);
   });
 });

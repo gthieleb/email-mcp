@@ -2,7 +2,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describeAttachments, prepareAttachments } from './attachments.js';
+import {
+  describeAttachments,
+  prepareAttachments,
+  resolveAttachmentBuffers,
+} from './attachments.js';
 
 // download_attachment's own description tells the model to get partIds from
 // get_email, and partId is the ONLY selector that works for inline cid images:
@@ -125,5 +129,154 @@ describe('prepareAttachments', () => {
 
   it('rejects a directory path', async () => {
     await expect(prepareAttachments([dir], 25)).rejects.toThrow(/not a file/i);
+  });
+
+  // Same memory rule on the send path: the encoded total must stop the call
+  // before a later base64 payload is decoded.
+  it('checks the total before decoding a later base64 entry', async () => {
+    const valid = Buffer.alloc(400).toString('base64');
+
+    await expect(
+      prepareAttachments(
+        [
+          { content: valid, filename: 'a.bin' },
+          { content: valid, filename: 'b.bin' },
+          { content: '****', filename: 'c.bin' },
+        ],
+        0.0005,
+      ),
+    ).rejects.toThrow(/send limit/i);
+  });
+});
+
+describe('resolveAttachmentBuffers', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'att-buf-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const LIMITS = {
+    maxFiles: 10,
+    maxFileBytes: 25 * 1024 * 1024,
+    maxTotalBytes: 40 * 1024 * 1024,
+  };
+
+  it('decodes base64 content to the original bytes', async () => {
+    const [resolved] = await resolveAttachmentBuffers(
+      [
+        {
+          content: Buffer.from('hallo anhang').toString('base64'),
+          filename: 'notiz.txt',
+          contentType: 'text/plain',
+        },
+      ],
+      LIMITS,
+    );
+
+    expect(resolved).toEqual({
+      filename: 'notiz.txt',
+      contentType: 'text/plain',
+      content: Buffer.from('hallo anhang'),
+    });
+  });
+
+  it('reads a path into a buffer and keeps the basename as filename', async () => {
+    const p = join(dir, 'report.pdf');
+    writeFileSync(p, Buffer.from('%PDF-1.4'));
+
+    const [resolved] = await resolveAttachmentBuffers([p], LIMITS);
+
+    expect(resolved?.filename).toBe('report.pdf');
+    expect(resolved?.content.toString()).toBe('%PDF-1.4');
+  });
+
+  it('detects the content type from the filename when none is given', async () => {
+    const [resolved] = await resolveAttachmentBuffers(
+      [{ content: Buffer.from('x').toString('base64'), filename: 'bild.png' }],
+      LIMITS,
+    );
+
+    expect(resolved?.contentType).toBe('image/png');
+  });
+
+  it('keeps a cid for inline embedding', async () => {
+    const [resolved] = await resolveAttachmentBuffers(
+      [{ content: Buffer.from('<svg/>').toString('base64'), filename: 'logo.svg', cid: 'logo@x' }],
+      LIMITS,
+    );
+
+    expect(resolved?.cid).toBe('logo@x');
+  });
+
+  it('rejects an entry with neither content nor path', async () => {
+    await expect(resolveAttachmentBuffers([{ filename: 'x.txt' }], LIMITS)).rejects.toThrow(
+      /content.*path|path.*content/i,
+    );
+  });
+
+  it('rejects a filename containing a path separator', async () => {
+    await expect(
+      resolveAttachmentBuffers([{ content: 'eA==', filename: '../../etc/passwd' }], LIMITS),
+    ).rejects.toThrow(/filename/i);
+  });
+
+  it('rejects more files than the limit allows', async () => {
+    const many = Array.from({ length: 3 }, (_, i) => ({
+      content: 'eA==',
+      filename: `f${i}.txt`,
+    }));
+
+    await expect(resolveAttachmentBuffers(many, { ...LIMITS, maxFiles: 2 })).rejects.toThrow(
+      /at most 2/i,
+    );
+  });
+
+  it('rejects a file above the per-file cap and names it', async () => {
+    await expect(
+      resolveAttachmentBuffers(
+        [{ content: Buffer.alloc(2000).toString('base64'), filename: 'gross.bin' }],
+        { ...LIMITS, maxFileBytes: 1000 },
+      ),
+    ).rejects.toThrow(/gross\.bin/);
+  });
+
+  it('rejects the set above the total cap and names the files', async () => {
+    const two = ['a.bin', 'b.bin'].map((filename) => ({
+      content: Buffer.alloc(800).toString('base64'),
+      filename,
+    }));
+
+    await expect(resolveAttachmentBuffers(two, { ...LIMITS, maxTotalBytes: 1000 })).rejects.toThrow(
+      /a\.bin[\s\S]*b\.bin/,
+    );
+  });
+
+  it('rejects invalid base64 instead of sending empty bytes', async () => {
+    for (const bad of ['abc', 'ab=c', 'aGVs bG8=', '****']) {
+      await expect(
+        resolveAttachmentBuffers([{ content: bad, filename: 'x.txt' }], LIMITS),
+      ).rejects.toThrow(/base64/i);
+    }
+  });
+
+  // The caps must bite before later payloads are decoded: ten 24 MB parts
+  // would otherwise sit in memory only to be rejected at 40 MB.
+  it('checks the running total before decoding a later entry', async () => {
+    const valid = Buffer.alloc(400).toString('base64');
+
+    await expect(
+      resolveAttachmentBuffers(
+        [
+          { content: valid, filename: 'a.bin' },
+          { content: valid, filename: 'b.bin' },
+          { content: '****', filename: 'c.bin' },
+        ],
+        { ...LIMITS, maxTotalBytes: 600 },
+      ),
+    ).rejects.toThrow(/total limit/i);
   });
 });

@@ -16,6 +16,7 @@ import type ImapService from '../../services/imap.service.js';
 import MailReadService from '../../services/mail-read.service.js';
 import type SmtpService from '../../services/smtp.service.js';
 import registerAttachmentTools from '../../tools/attachments.tool.js';
+import registerDraftTools from '../../tools/drafts.tool.js';
 import registerEmailsTools from '../../tools/emails.tool.js';
 import registerSendTools from '../../tools/send.tool.js';
 
@@ -47,6 +48,7 @@ export async function createMcpHarness(
   const mailReadService = new MailReadService(imapService);
   registerEmailsTools(server, mailReadService, imapService);
   registerAttachmentTools(server, mailReadService);
+  registerDraftTools(server, imapService, smtpService);
   registerSendTools(server, smtpService, {
     globalMb: maxAttachmentMb,
     forAccount: () => maxAttachmentMb,

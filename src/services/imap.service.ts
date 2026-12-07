@@ -7,6 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ImapFlow } from 'imapflow';
 import libmime from 'libmime';
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import type { IConnectionManager } from '../connections/types.js';
 import {
   safeAttachmentFilename,
@@ -31,6 +32,7 @@ import type {
 import { unflowFormatFlowed } from '../utils/body-format.js';
 import { stripHtml } from '../utils/html.js';
 import { imapCommand } from '../utils/imap-error.js';
+import type { ResolvedAttachment } from './attachments.js';
 import type { ReconnectEvent } from './event-bus.js';
 import eventBus from './event-bus.js';
 import type { LabelStrategy } from './label-strategy.js';
@@ -1328,6 +1330,8 @@ export default class ImapService {
       html?: boolean;
       inReplyTo?: string;
       references?: string[];
+      /** Files to store in the draft, already resolved to bytes. */
+      attachments?: ResolvedAttachment[];
     },
   ): Promise<{ id: number; mailbox: string }> {
     // Validate before touching the network: every one of these is spliced
@@ -1347,56 +1351,84 @@ export default class ImapService {
     const drafts = mailboxes.find((mb) => mb.specialUse === '\\Drafts');
     const draftsPath = drafts?.path ?? 'Drafts';
 
-    // Construct RFC 822 message. A header carries 7-bit ASCII only, so any
-    // non-ASCII in the subject or display name becomes an RFC 2047 encoded
-    // word; encodeWords leaves a pure-ASCII value untouched.
-    const headers = [
-      `From: ${formatFromHeader(account.fullName, account.email)}`,
-      `To: ${options.to.join(', ')}`,
-      `Subject: ${libmime.encodeWords(options.subject)}`,
-      `Date: ${new Date().toUTCString()}`,
-      `MIME-Version: 1.0`,
-    ];
-
-    if (options.cc?.length) headers.push(`Cc: ${options.cc.join(', ')}`);
-    if (options.bcc?.length) headers.push(`Bcc: ${options.bcc.join(', ')}`);
-    if (options.inReplyTo) headers.push(`In-Reply-To: ${options.inReplyTo}`);
-    if (options.references?.length) {
-      // One message-id per continuation line: valid RFC 5322 folding that can
-      // never produce an overlong header line.
-      headers.push(`References: ${options.references.join('\r\n ')}`);
-    }
-
-    let body: string;
-    if (options.html) {
-      // Mirrors what send_email puts on the wire: an HTML-only draft reads as
-      // raw markup in any client that opens the Drafts folder, and sendDraft
-      // would have to regenerate the alternative at send time anyway.
-      const boundary = `----email-mcp-${randomUUID()}`;
-      headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
-      body = [
-        `--${boundary}`,
-        'Content-Type: text/plain; charset=utf-8',
-        'Content-Transfer-Encoding: base64',
-        '',
-        base64Body(stripHtml(options.body)),
-        `--${boundary}`,
-        'Content-Type: text/html; charset=utf-8',
-        'Content-Transfer-Encoding: base64',
-        '',
-        base64Body(options.body),
-        `--${boundary}--`,
-      ].join('\r\n');
+    // Construct RFC 822 message.
+    let rawMessage: Buffer;
+    if (options.attachments?.length) {
+      // Attachments need a real MIME composer: the hand-built header block
+      // below cannot express multipart bodies. A draft without files keeps
+      // that block untouched, byte for byte.
+      rawMessage = await new MailComposer({
+        from: formatFromHeader(account.fullName, account.email),
+        to: options.to,
+        ...(options.cc?.length ? { cc: options.cc } : {}),
+        ...(options.bcc?.length ? { bcc: options.bcc } : {}),
+        subject: options.subject,
+        ...(options.html
+          ? { html: options.body, text: stripHtml(options.body) }
+          : { text: options.body }),
+        ...(options.inReplyTo ? { inReplyTo: options.inReplyTo } : {}),
+        ...(options.references?.length ? { references: options.references } : {}),
+        attachments: options.attachments.map((a) => ({
+          filename: a.filename,
+          content: a.content,
+          contentType: a.contentType,
+          ...(a.cid ? { cid: a.cid } : {}),
+        })),
+      })
+        .compile()
+        .build();
     } else {
-      headers.push('Content-Type: text/plain; charset=utf-8');
-      headers.push('Content-Transfer-Encoding: base64');
-      body = base64Body(options.body);
-    }
+      // A header carries 7-bit ASCII only, so any non-ASCII in the subject or
+      // display name becomes an RFC 2047 encoded word; encodeWords leaves a
+      // pure-ASCII value untouched.
+      const headers = [
+        `From: ${formatFromHeader(account.fullName, account.email)}`,
+        `To: ${options.to.join(', ')}`,
+        `Subject: ${libmime.encodeWords(options.subject)}`,
+        `Date: ${new Date().toUTCString()}`,
+        `MIME-Version: 1.0`,
+      ];
 
-    const rawMessage = `${headers.join('\r\n')}\r\n\r\n${body}`;
+      if (options.cc?.length) headers.push(`Cc: ${options.cc.join(', ')}`);
+      if (options.bcc?.length) headers.push(`Bcc: ${options.bcc.join(', ')}`);
+      if (options.inReplyTo) headers.push(`In-Reply-To: ${options.inReplyTo}`);
+      if (options.references?.length) {
+        // One message-id per continuation line: valid RFC 5322 folding that can
+        // never produce an overlong header line.
+        headers.push(`References: ${options.references.join('\r\n ')}`);
+      }
+
+      let body: string;
+      if (options.html) {
+        // Mirrors what send_email puts on the wire: an HTML-only draft reads as
+        // raw markup in any client that opens the Drafts folder, and sendDraft
+        // would have to regenerate the alternative at send time anyway.
+        const boundary = `----email-mcp-${randomUUID()}`;
+        headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
+        body = [
+          `--${boundary}`,
+          'Content-Type: text/plain; charset=utf-8',
+          'Content-Transfer-Encoding: base64',
+          '',
+          base64Body(stripHtml(options.body)),
+          `--${boundary}`,
+          'Content-Type: text/html; charset=utf-8',
+          'Content-Transfer-Encoding: base64',
+          '',
+          base64Body(options.body),
+          `--${boundary}--`,
+        ].join('\r\n');
+      } else {
+        headers.push('Content-Type: text/plain; charset=utf-8');
+        headers.push('Content-Transfer-Encoding: base64');
+        body = base64Body(options.body);
+      }
+
+      rawMessage = Buffer.from(`${headers.join('\r\n')}\r\n\r\n${body}`);
+    }
 
     const appendResult = await imapCommand(`Saving draft to "${draftsPath}"`, () =>
-      client.append(draftsPath, Buffer.from(rawMessage), ['\\Draft', '\\Seen']),
+      client.append(draftsPath, rawMessage, ['\\Draft', '\\Seen']),
     );
 
     return {
