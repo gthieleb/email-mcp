@@ -168,13 +168,12 @@ export default async function runHttp(argv: string[]): Promise<void> {
     );
   }
 
-  const server = buildServer(services);
-
-  // Stateless Streamable HTTP (no session IDs) — matches the 2026-07-28 model.
-  const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  await server.connect(transport);
-
-  const background = startBackgroundServices(services, server.server);
+  // Background services get their own server graph. It is deliberately not
+  // bound to a transport: watcher/scheduler notifications have no live peer,
+  // which is the same situation as before. Tool calls are served by
+  // per-request servers below.
+  const backgroundServer = buildServer(services);
+  const background = startBackgroundServices(services, backgroundServer.server);
 
   // DNS-rebinding protection. Default to loopback names plus the bind host; a
   // reverse-proxy deployment sets EMAIL_MCP_HTTP_ALLOWED_HOSTS to its public
@@ -220,6 +219,17 @@ export default async function runHttp(argv: string[]): Promise<void> {
         return;
       }
 
+      // Stateless Streamable HTTP (MCP spec 2026-07-28): one server + one
+      // transport per request. The SDK transport keeps initialization state,
+      // so a single reused instance answers 500 to every request after the
+      // first and drops every client from the catalog.
+      const server = buildServer(services);
+      const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      res.on('close', () => {
+        void transport.close().catch(() => {});
+        void server.close().catch(() => {});
+      });
+      await server.connect(transport);
       await transport.handleRequest(req, res);
     })().catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
@@ -237,7 +247,7 @@ export default async function runHttp(argv: string[]): Promise<void> {
       httpServer.close(() => resolve());
     });
     await services.connections.closeAll();
-    await server.close();
+    await backgroundServer.close();
   };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
